@@ -11,7 +11,7 @@
 //
 
 #ifndef DK_VERSION
-#define DK_VERSION @"1.0.0"
+#define DK_VERSION @"1.0.1"
 #endif
 
 #import "TZDebugExport.h"

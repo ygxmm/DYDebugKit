@@ -1,6 +1,6 @@
 Package: com.tzyhb.tzyhb
 Name: tzyhb
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm
 Description: An iOS debug collection tweak.
 Maintainer: tzyhb

@@ -738,23 +738,40 @@ static void DYAttachToCurrentWindows(void) {
 #pragma mark - Constructor
 
 
-// === 监听全局触摸事件 ===
+// === 记录目标 App 的原始触摸命中；排除调试浮窗自身，避免导出按钮覆盖采样结果 ===
 #import <objc/runtime.h>
 
 %hook UIWindow
 - (void)sendEvent:(UIEvent *)event {
-    %orig;
-    if (event.type == UIEventTypeTouches) {
-        NSSet *touches = [event allTouches];
-        UITouch *touch = [touches anyObject];
-        if (touch && touch.phase == UITouchPhaseEnded) {
+    if (event.type == UIEventTypeTouches && self != gWindow) {
+        UITouch *latestTouch = nil;
+        UIView *latestHitView = nil;
+        CGPoint latestPoint = CGPointZero;
+        NSTimeInterval latestTimestamp = 0.0;
+
+        for (UITouch *touch in event.allTouches) {
+            if (touch.phase != UITouchPhaseEnded || touch.window != self) continue;
+            UIView *hitView = touch.view;
+            if (hitView == nil) continue;
+
             CGPoint point = [touch locationInView:self];
-            UIView *hitView = [self hitTest:point withEvent:event];
-            if (hitView) {
-                DKRecordHitTest(hitView, point);
+            BOOL isLater = latestTouch == nil || touch.timestamp > latestTimestamp;
+            BOOL winsTie = latestTouch != nil && touch.timestamp == latestTimestamp &&
+                (point.x < latestPoint.x ||
+                 (point.x == latestPoint.x && point.y < latestPoint.y));
+            if (isLater || winsTie) {
+                latestTouch = touch;
+                latestHitView = hitView;
+                latestPoint = point;
+                latestTimestamp = touch.timestamp;
             }
         }
+
+        // Snapshot before UIKit dispatches the event: app actions may replace
+        // the hit view or change its responder chain during %orig.
+        if (latestHitView != nil) DKRecordHitTest(latestHitView, latestPoint);
     }
+    %orig;
 }
 %end
 

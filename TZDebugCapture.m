@@ -7,7 +7,7 @@
 //
 
 #ifndef DK_VERSION
-#define DK_VERSION @"1.0.0"
+#define DK_VERSION @"1.0.1"
 #endif
 
 #import "TZDebugCapture.h"
@@ -799,43 +799,61 @@ static void DKCollectAnomaliesFromView(UIView *v, NSMutableString *out, CGRect w
 
 #pragma mark - 内置探针：最后一次点击命中 (Hit Test)
 
-static UIView *gLastHitView = nil;
-static CGPoint gLastHitPoint = {0, 0};
-static NSDate *gLastHitTime = nil;
+// Keep only the diagnostic values, not a live UIView: retaining the last
+// tapped view can keep an obsolete hierarchy alive until another touch.
+static NSString *gLastHitSnapshot = nil;
+
+static NSObject *DKHitTestSnapshotLock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
+static NSString *DKCreateHitTestSnapshot(UIView *hitView, CGPoint point) {
+    if (hitView == nil) return nil;
+
+    NSMutableString *snapshot = [NSMutableString string];
+    [snapshot appendFormat:@"Touch Point: %@\n", NSStringFromCGPoint(point)];
+    [snapshot appendFormat:@"Time: %@\n\n", [NSDate date]];
+    [snapshot appendString:@"--- Hit View Info ---\n"];
+    [snapshot appendFormat:@"Class: %@\n", NSStringFromClass([hitView class])];
+    [snapshot appendFormat:@"Frame: %@\n", NSStringFromCGRect(hitView.frame)];
+    [snapshot appendString:@"\n--- Responder Chain (点击事件传给谁) ---\n"];
+
+    UIResponder *responder = hitView;
+    int depth = 0;
+    while (responder != nil && depth < 15) {
+        [snapshot appendFormat:@"%@[%d] %@\n",
+         (depth == 0 ? @"> " : @"  "), depth, NSStringFromClass([responder class])];
+        responder = responder.nextResponder;
+        depth++;
+    }
+    return [snapshot copy];
+}
 
 void DKRecordHitTest(UIView *hitView, CGPoint point) {
-    gLastHitView = hitView;
-    gLastHitPoint = point;
-    gLastHitTime = [NSDate date];
+    NSString *snapshot = DKCreateHitTestSnapshot(hitView, point);
+    @synchronized (DKHitTestSnapshotLock()) {
+        gLastHitSnapshot = snapshot;
+    }
 }
 
 static NSString *TZCaptureHitTestProbe(UIWindow *window) {
     NSMutableString *out = [NSMutableString string];
     [out appendString:@"# Touch Hit Test Probe\n"];
     [out appendString:@"# 记录用户在点击悬浮球导出前，最后一次触摸屏幕命中的视图\n\n"];
-    
-    if (!gLastHitView || !gLastHitTime) {
+
+    NSString *snapshot = nil;
+    @synchronized (DKHitTestSnapshotLock()) {
+        snapshot = [gLastHitSnapshot copy];
+    }
+    if (!snapshot) {
         [out appendString:@"(No touch recorded yet)\n"];
         return out;
     }
-    
-    [out appendFormat:@"Touch Point: %@\n", NSStringFromCGPoint(gLastHitPoint)];
-    [out appendFormat:@"Time: %@\n\n", gLastHitTime];
-    
-    [out appendString:@"--- Hit View Info ---\n"];
-    [out appendFormat:@"Class: %@\n", NSStringFromClass([gLastHitView class])];
-    [out appendFormat:@"Frame: %@\n", NSStringFromCGRect(gLastHitView.frame)];
-    
-    [out appendString:@"\n--- Responder Chain (点击事件传给谁) ---\n"];
-    UIResponder *r = gLastHitView;
-    int depth = 0;
-    while (r && depth < 15) {
-        [out appendFormat:@"%@[%d] %@\n", 
-         (depth == 0 ? @"> " : @"  "), depth, NSStringFromClass([r class])];
-        r = r.nextResponder;
-        depth++;
-    }
-    
+
+    [out appendString:snapshot];
     return out;
 }
 
