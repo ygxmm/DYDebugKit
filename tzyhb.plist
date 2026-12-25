@@ -6,7 +6,7 @@
     <dict>
         <key>Bundles</key>
         <array>
-            <string>com.xingin.xhs</string>
+            <string>com.apple.Preferences</string>
         </array>
     </dict>
 </dict>

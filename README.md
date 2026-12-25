@@ -10,7 +10,7 @@
 make clean package FINALPACKAGE=1
 ```
 
-首次安装默认注入 `com.xingin.xhs`（小红书）。插件进入目标 App 后会自动显示悬浮入口，不需要双指长按；仍可在系统设置的 DYDebugKit 面板调整目标。完全退出并重开目标 App 后生效。SpringBoard 和 App Extension 不会启用探针。
+首次安装默认注入系统设置 `com.apple.Preferences`，用于确认插件已加载。插件进入目标 App 后会自动显示悬浮入口，不需要双指长按；仍可在系统设置的 DYDebugKit 面板选择任意允许的 App。完全退出并重开目标 App 后生效。SpringBoard 和 App Extension 不会启用探针。
 
 ## 使用
 
