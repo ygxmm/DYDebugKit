@@ -37,7 +37,7 @@ CD_CORE_FILES += $(wildcard classdump-core/Visitors/*.m)
 CD_CORE_FILES += $(filter-out classdump-core/Extras/blowfish.c,$(wildcard classdump-core/Extras/*.c))
 CD_CORE_FILES += $(wildcard classdump-core/Extensions/*.mm)
 CD_CORE_FILES += TZStaticClassDump.m
-tzyhb_FILES = Entry.xm TZDebugCapture.m TZDebugExport.m TZClassDump.m TZZipWriter.m TZAudioProbe.m $(CD_CORE_FILES)
+tzyhb_FILES = Entry.xm DYDebugPanel.m DYDebugOverlay.m TZDebugCapture.m TZDebugExport.m TZClassDump.m TZZipWriter.m TZAudioProbe.m $(CD_CORE_FILES)
 tzyhb_CFLAGS = -fobjc-arc -Wall -Wextra -Wno-unknown-warning-option -Wno-unused-parameter -Wno-unused-function
 tzyhb_CFLAGS += -Iclassdump-core -include classdump-core/class-dump-Prefix.pch
 tzyhb_CFLAGS += -Iclassdump-core/Core -Iclassdump-core/Cursors -Iclassdump-core/Extensions
@@ -83,6 +83,7 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 # ============================================================
 BUNDLE_NAME = tzyhbPrefs
 tzyhbPrefs_FILES = $(wildcard tzyhbPrefs/*.m)
+tzyhbPrefs_CFLAGS = -fobjc-arc
 tzyhbPrefs_FRAMEWORKS = UIKit Foundation
 tzyhbPrefs_LDFLAGS = -Wl,-undefined,dynamic_lookup
 tzyhbPrefs_INSTALL_PATH = /Library/PreferenceBundles

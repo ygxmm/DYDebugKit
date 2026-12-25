@@ -10,6 +10,9 @@
 
 #import <Foundation/Foundation.h>
 #import "TZDebugCapture.h"
+#import "DYFlow.h"
+
+typedef void (^DYExportProgress)(DYStage stage, NSUInteger completed, NSUInteger total);
 
 typedef NS_ENUM(NSUInteger, TZDebugExportMode) {
     TZDebugExportModePage,
@@ -23,6 +26,10 @@ extern NSString *const TZDebugExportWorkingDirectoryKey;
 @interface TZDebugExportResult : NSObject
 @property (nonatomic, strong) NSURL *zipURL;
 @property (nonatomic, strong) NSURL *workingDirectoryURL;
+@property (nonatomic, assign) NSUInteger fileCount;
+@property (nonatomic, assign) unsigned long long byteCount;
+@property (nonatomic, assign) NSUInteger warningCount;
+@property (nonatomic, assign) BOOL includesScreenshot;
 @end
 
 #ifdef __cplusplus
@@ -32,7 +39,7 @@ extern "C" {
 /// 在后台线程生成导出包。失败时返回 nil，并通过 error 返回真实原因。
 TZDebugExportResult *TZDebugCreateExport(TZDebugExportContext *context,
                                          TZDebugExportMode mode,
-                                         void (^progress)(NSString *text),
+                                         DYExportProgress progress,
                                          NSError **error);
 
 /// 分享完成或取消后删除工作目录和 zip。

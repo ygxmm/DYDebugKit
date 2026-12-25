@@ -1,6 +1,6 @@
-# tzyhb
+# DYDebugKit
 
-独立的通用 iOS 调试采集插件示例：悬浮入口、窗口/视图树/VC 树采集、截图与本地诊断目录导出。
+面向获准调试应用的 iOS 诊断工具：悬浮入口、页面快照、类头文件导出和本地 ZIP 分享。
 
 ## 构建
 
@@ -10,12 +10,21 @@
 make clean package FINALPACKAGE=1
 ```
 
-本工程没有针对任何第三方 App 的私有类名、业务 Hook 或逆向逻辑。`tzyhb.plist` 中的 `com.apple.UIKit` 是未配置目标时的占位过滤项；首次使用请在系统设置的 tzyhb 面板中选择目标 App 并保存，再按提示重启该 App。SpringBoard 会被插件主动排除，不是可用的默认目标。
+首次安装后先在系统设置的 DYDebugKit 面板选择目标 App 并保存，再完全退出并重开目标 App。默认过滤器不匹配任何 App；SpringBoard 和 App Extension 不会启用探针。
 
-## 输出
+## 使用
 
-导出的诊断目录包括：
-- `metadata.json`
-- `view-tree.txt`
-- `view-controllers.txt`
-- `screenshot.png`
+- 两指长按 1.5 秒调出悬浮入口。可拖动入口；位置会贴近安全区边缘并记住。
+- 选择“当前页面”或“全部类”。截图默认关闭，仅在当前页面模式单独开启。
+- 生成期间可收起面板；任务会继续，点悬浮入口可查看进度。
+- 生成完成后先核对范围、文件数和 ZIP 大小，再手动分享或丢弃。
+- 分享完成或取消后清理该任务文件。设置修改需显式保存，并重开目标 App 才生效。
+
+页面包包含树、控制器、页面文本、探针和本页类头文件；即使不附截图，页面文字仍可能带隐私信息。截图仅在目标和同场景窗口尺寸、遮盖区域均通过校验时写入；无法确认时本次不附图。导出错误详情不会包含底层异常原文。
+
+## 界面参考
+
+新面板参考 Apple Human Interface Guidelines 的原生排版、可访问性与深浅色规则，并参考 Pulse 的日志工具层次；布局、插图和交互为本项目重新实现。
+
+- https://developer.apple.com/design/human-interface-guidelines/
+- https://github.com/kean/Pulse

@@ -163,13 +163,16 @@ static void DKRecordError(DKExportSink *sink,
         @"critical": @(critical),
         @"domain": error.domain ?: @"",
         @"code": @(error.code),
-        @"message": error.localizedDescription ?: @"unknown error",
+        // 不把底层错误描述（可能含绝对路径或应用原文）写入分享包。
     }];
 }
 
 static BOOL DKWriteData(DKExportSink *sink, NSString *relativePath, NSData *data, BOOL critical) {
-    if (sink.files.count >= kDKMaxExportFiles) {
+    // 为清单预留最后一个名额；清单写不出不能返回“成功”。
+    BOOL manifest = [relativePath isEqualToString:@"manifest.json"];
+    if (sink.files.count >= kDKMaxExportFiles - (manifest ? 0 : 1)) {
         sink.droppedFiles++;
+        if (critical) sink.criticalFailed = YES;
         return NO;
     }
 
@@ -223,9 +226,10 @@ static BOOL DKWriteString(DKExportSink *sink, NSString *relativePath, NSString *
 
 static BOOL DKWriteJSON(DKExportSink *sink, NSString *relativePath, id object, BOOL critical) {
     NSError *jsonError = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:object ?: @{}
-                                                   options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
-                                                     error:&jsonError];
+    id value = object ?: @{};
+    NSData *data = [NSJSONSerialization isValidJSONObject:value]
+        ? [NSJSONSerialization dataWithJSONObject:value options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:&jsonError]
+        : nil;
     if (!data) {
         DKRecordError(sink, relativePath, @"json",
                       jsonError ?: DKMakeExportError(11, @"JSON 序列化失败", nil), critical);
@@ -243,11 +247,11 @@ static NSString *DKModeName(TZDebugExportMode mode) {
 
 #pragma mark - README
 
-static NSString *DKReadme(TZDebugExportContext *context, TZDebugExportMode mode) {
+static NSString *DKReadme(TZDebugExportContext *context, TZDebugExportMode mode, BOOL screenshot) {
     NSDictionary *meta = context.metadata;
     NSMutableString *text = [NSMutableString string];
     
-    [text appendFormat:@"tz Runtime Snapshot\n"];
+    [text appendFormat:@"DYDebugKit\n"];
     [text appendFormat:@"App: %@ %@ (%@) | System: %@ %@ | Time: %@\n\n",
         meta[@"bundleName"] ?: @"UnknownApp", meta[@"appVersion"], meta[@"buildVersion"], meta[@"deviceModel"], meta[@"systemVersion"], meta[@"generatedAt"]];
 
@@ -259,7 +263,7 @@ static NSString *DKReadme(TZDebugExportContext *context, TZDebugExportMode mode)
     [text appendString:@"- 采集元数据。包含 App 版本、系统版本、屏幕尺寸、目标窗口信息。\n\n"];
 
     if (mode == TZDebugExportModeAllClasses) {
-        [text appendString:@"[classes/] 运行时类头文件\n"];
+        [text appendString:@"[page/classes/] 运行时类头文件\n"];
         [text appendString:@"- 按加载镜像分组，包含本次全量类导出生成的头文件。\n"];
         [text appendString:@"- 本模式不生成页面树、交互探针或截图。\n\n"];
     } else {
@@ -280,8 +284,11 @@ static NSString *DKReadme(TZDebugExportContext *context, TZDebugExportMode mode)
         [text appendString:@"  * === Summary === 段：包含可见/隐藏数量、坐标是否重叠 (visible_overlaps)、总宽。\n"];
         [text appendString:@"  * === TabBar === 段：具体视图层级、按钮名称 (label)、frame。\n\n"];
 
-        [text appendString:@"[ui/] 视觉辅助\n"];
-        [text appendString:@"- screenshot.png      目标场景截图；可编辑输入区域会遮蔽。\n\n"];
+        if (screenshot) {
+            [text appendString:@"[ui/] 视觉辅助\n- screenshot.png      请核对截图和页面文字，留意隐私。\n\n"];
+        } else {
+            [text appendString:@"本次不含截图，仍可能有页面文字。\n\n"];
+        }
 
         [text appendString:@"[常见排查场景]\n"];
         [text appendString:@"- 按钮不见了：看 view-tree.txt 或 tabbar.txt 里的 hidden 字段。\n"];
@@ -291,7 +298,7 @@ static NSString *DKReadme(TZDebugExportContext *context, TZDebugExportMode mode)
 
     return text;
 }
-static void DKWritePageClasses(DKExportSink *sink, NSArray<NSString *> *classNames, void (^progress)(NSString *text)) {
+static void DKWritePageClasses(DKExportSink *sink, NSArray<NSString *> *classNames, DYExportProgress progress) {
     if (!classNames || classNames.count == 0) return;
     NSArray *sortedNames = [classNames sortedArrayUsingSelector:@selector(compare:)];
     
@@ -302,12 +309,6 @@ static void DKWritePageClasses(DKExportSink *sink, NSArray<NSString *> *classNam
         for (NSUInteger i = 0; i < total; i += batchSize) {
             NSUInteger length = MIN(batchSize, total - i);
             NSArray *batch = [sortedNames subarrayWithRange:NSMakeRange(i, length)];
-            
-            // 实时更新进度条
-            if (progress) {
-                NSString *msg = [NSString stringWithFormat:@"解析全量类 %lu/%lu (%lu%%)", (unsigned long)i, (unsigned long)total, (unsigned long)(i * 100 / total)];
-                progress(msg);
-            }
             
             NSMutableString *hugeStr = [NSMutableString stringWithCapacity:1024 * 1024 * 5];
             [hugeStr appendFormat:@"// TZ Universal Class Dump - Part %lu\n\n", (unsigned long)(i/batchSize + 1)];
@@ -322,21 +323,18 @@ static void DKWritePageClasses(DKExportSink *sink, NSArray<NSString *> *classNam
                             [hugeStr appendString:@"\n\n"];
                         }
                     } @catch (NSException *exception) {
-                        DKRecordError(sink, name, @"page-class", DKMakeExportError(20, exception.reason ?: @"类解析异常", nil), NO);
+                        DKRecordError(sink, name, @"page-class", DKMakeExportError(20, @"类解析异常", nil), NO);
                     }
                 }
             }
             NSString *fileName = [NSString stringWithFormat:@"page/classes/AllClasses_Part%lu.h", (unsigned long)(i/batchSize + 1)];
             DKWriteString(sink, fileName, hugeStr, NO);
+            if (progress) progress(DYWriting, i + length, total);
         }
-        if (progress) progress(@"全量类导出完成 (100%)");
     } else {
         for (NSUInteger i = 0; i < sortedNames.count; i++) {
             NSString *name = sortedNames[i];
-            if (progress) {
-                NSString *msg = [NSString stringWithFormat:@"解析页面类 %lu/%lu", (unsigned long)(i+1), (unsigned long)sortedNames.count];
-                progress(msg);
-            }
+            if (progress) progress(DYWriting, i, sortedNames.count);
             @autoreleasepool {
                 @try {
                     Class cls = NSClassFromString(name);
@@ -345,19 +343,20 @@ static void DKWritePageClasses(DKExportSink *sink, NSArray<NSString *> *classNam
                     NSString *relative = [@"page/classes" stringByAppendingPathComponent:[DKSafeFileName(name) stringByAppendingString:@".h"]];
                     DKWriteString(sink, relative, header, NO);
                 } @catch (NSException *exception) {
-                    DKRecordError(sink, name, @"page-class", DKMakeExportError(20, exception.reason ?: @"类解析异常", nil), NO);
+                    DKRecordError(sink, name, @"page-class", DKMakeExportError(20, @"类解析异常", nil), NO);
                 }
             }
         }
+        if (progress) progress(DYWriting, sortedNames.count, sortedNames.count);
     }
 }
 
 static void DKWritePageFiles(DKExportSink *sink,
                              TZDebugExportContext *context,
-                             void (^progress)(NSString *text)) {
-    if (progress) progress(@"写入页面结构...");
+                             DYExportProgress progress) {
+    if (progress) progress(DYWriting, 0, 0);
     DKWriteJSON(sink, @"page/windows.json", context.windowsJSON ?: @[], NO);
-        NSArray *swiftArr = TZGetCapturedPageSwiftClasses();
+    NSArray *swiftArr = context.pageSwiftClassNames;
     if (swiftArr.count > 0) {
         swiftArr = [swiftArr sortedArrayUsingSelector:@selector(compare:)];
         NSString *swiftStr = [swiftArr componentsJoinedByString:@"\n"];
@@ -365,9 +364,9 @@ static void DKWritePageFiles(DKExportSink *sink,
     } else {
         DKWriteString(sink, @"page/swift_classes.txt", @"(当前页面未抓取到 Swift 类)", NO);
     }
-    
-DKWriteString(sink, @"page/view-tree.txt", context.viewTreeText, NO);
-    DKWriteJSON(sink, @"page/view-tree.json", context.viewTreeJSON ?: @[], NO);
+
+    DKWriteString(sink, @"page/view-tree.txt", context.viewTreeText, NO);
+    DKWriteJSON(sink, @"page/view-tree.json", context.viewTreeJSON ?: @[], YES);
     DKWriteJSON(sink, @"page/selected-view.json", context.selectedViewJSON ?: @{}, NO);
     DKWriteString(sink, @"page/view-controllers.txt", context.viewControllersText, NO);
     DKWriteJSON(sink, @"page/layers.json", context.layersJSON ?: @[], NO);
@@ -375,14 +374,13 @@ DKWriteString(sink, @"page/view-tree.txt", context.viewTreeText, NO);
     DKWriteString(sink, @"page/texts.txt", context.textsText ?: @"(empty)\n", NO);
     DKWriteString(sink, @"page/images.txt", context.imagesText ?: @"(empty)\n", NO); // DK_FEATURE_IMAGES
     DKWriteString(sink, @"page/responders.txt", context.respondersText ?: @"(empty)\n", NO); // DK_FEATURE_RESPONDERS
-    if (progress) progress(@"导出本页类头文件...");
     DKWritePageClasses(sink, context.pageClassNames ?: @[], progress);
 }
 
 #pragma mark - 全部类导出
 
-static void DKWriteAllClasses(DKExportSink *sink, void (^progress)(NSString *text)) {
-    if (progress) progress(@"正在极速获取全量类并按模块分组...");
+static void DKWriteAllClasses(DKExportSink *sink, DYExportProgress progress) {
+    if (progress) progress(DYWriting, 0, 0);
     
     extern NSDictionary<NSString *, NSArray<NSValue *> *> *TZClassDumpGroupedClasses(void);
     NSDictionary<NSString *, NSArray<NSValue *> *> *groupedClasses = TZClassDumpGroupedClasses();
@@ -402,10 +400,7 @@ static void DKWriteAllClasses(DKExportSink *sink, void (^progress)(NSString *tex
         
         NSUInteger totalClasses = classValues.count;
         
-        if (progress) {
-            progress([NSString stringWithFormat:@"导出 [%@] %lu/%lu", safeImageName, (unsigned long)currentImage, (unsigned long)totalImages]);
-        }
-        
+        if (progress) progress(DYWriting, currentImage - 1, totalImages);
         for (NSUInteger i = 0; i < totalClasses; i++) {
             Class cls = (__bridge Class)[classValues[i] pointerValue];
             if (!cls) continue;
@@ -424,21 +419,21 @@ static void DKWriteAllClasses(DKExportSink *sink, void (^progress)(NSString *tex
                         DKWriteString(sink, relative, header, NO);
                     }
                 } @catch (NSException *e) {
-                    NSLog(@"[TZClassDump] Error: %@", e.reason);
+                    DKRecordError(sink, @"page/classes", @"class", DKMakeExportError(20, @"类解析异常", nil), NO);
                 }
             }
         }
     }
     
-    if (progress) progress(@"全量类导出完成 (100%)");
+    if (progress) progress(DYWriting, totalImages, totalImages);
 }
 
 #pragma mark - 音频内容
 
 static void DKWriteAudioFiles(DKExportSink *sink,
                               TZAudioProbeCapture *capture,
-                              void (^progress)(NSString *text)) {
-    if (progress) progress(@"写入音频采集结果...");
+                              DYExportProgress progress) {
+    if (progress) progress(DYWriting, 0, 0);
     // 这九项是音频导出的全部意义所在，任何一项写不出去都该让导出失败，
     // 而不是交出一个看起来成功、其实缺内容的包。
     DKWriteString(sink, @"probe/audio-summary.txt", capture.summaryText, YES);
@@ -460,76 +455,94 @@ static void DKWriteAudioFiles(DKExportSink *sink,
     }
 }
 
-#pragma mark - 导出入口
+#pragma mark - 工作目录与清单
 
-TZDebugExportResult *TZDebugCreateExport(TZDebugExportContext *context,
-                                         TZDebugExportMode mode,
-                                         void (^progress)(NSString *text),
-                                         NSError **error) {
-    TZRefreshValidClassSet();
+// 只认本版生成的 UUID 名称，不清扫相邻目录，也不把同一秒的两个任务当成同一份。
+static NSString *DKJobKey(NSString *name) {
+    NSString *stem = [name.pathExtension isEqualToString:@"zip"] ? name.stringByDeletingPathExtension : name;
+    NSString *prefix = @"DYDebugKit-";
+    if (![stem hasPrefix:prefix] || stem.length != prefix.length + 36) return nil;
+    NSUUID *uid = [[NSUUID alloc] initWithUUIDString:[stem substringFromIndex:prefix.length]];
+    return uid ? stem : nil;
+}
 
-    if (!context || (mode == TZDebugExportModeAudio && !context.audioCapture)) {
-        if (error) *error = DKMakeExportError(1, @"导出上下文不完整", nil);
-        return nil;
-    }
+// 以结果对象作租约。生成中、已就绪、系统分享中的对象仍有强引用，不能被后续任务回收。
+static NSHashTable<TZDebugExportResult *> *DKLeases(void) {
+    static NSHashTable *leases;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ leases = NSHashTable.weakObjectsHashTable; });
+    return leases;
+}
 
-    NSString *state = mode == TZDebugExportModeAudio ? (context.audioCapture.declaredState ?: @"unknown") : @"";
-    NSString *suffix = state.length ? [NSString stringWithFormat:@"-%@", DKSafeFileName(state)] : @"";
-    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"Unknown";
-    NSString *appName = NSBundle.mainBundle.infoDictionary[@"CFBundleDisplayName"] ?: NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: @"UnknownApp";
-    NSString *rootName = [NSString stringWithFormat:@"tz-%@-Debug-%@%@-%lld",
-                          DKSafeFileName(appName),
-                          DKModeName(mode), suffix,
-                          (long long)NSDate.date.timeIntervalSince1970];
-    NSString *cacheRoot = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
-    if (cacheRoot.length == 0) cacheRoot = NSTemporaryDirectory();
-    NSString *appDir = [[[cacheRoot stringByAppendingPathComponent:@"tz"] stringByAppendingPathComponent:DKSafeFileName(bid)] stringByStandardizingPath];
-    NSString *rootDir = [[appDir stringByAppendingPathComponent:rootName] stringByStandardizingPath];
-    NSString *zipPath = [[appDir stringByAppendingPathComponent:[rootName stringByAppendingString:@".zip"]] stringByStandardizingPath];
-    NSString *appPrefix = [appDir hasSuffix:@"/"] ? appDir : [appDir stringByAppendingString:@"/"];
-    if (![rootDir hasPrefix:appPrefix] || [rootDir isEqualToString:appDir] ||
-        ![rootDir.stringByDeletingLastPathComponent isEqualToString:appDir] ||
-        ![zipPath hasPrefix:appPrefix] || ![zipPath.stringByDeletingLastPathComponent isEqualToString:appDir]) {
-        if (error) *error = DKMakeExportError(13, @"导出目录名无效或越界", nil);
-        return nil;
-    }
+static void DKPruneInactive(NSString *dir) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    [fm createDirectoryAtPath:appDir withIntermediateDirectories:YES attributes:nil error:nil];
-
-    // 自动清理：每个 app 目录只保留最近 3 份导出，避免垃圾累积
-    NSArray<NSString *> *existingNames = [fm contentsOfDirectoryAtPath:appDir error:nil];
-    NSMutableArray<NSString *> *oldDirs = [NSMutableArray array];
-    for (NSString *n in existingNames) {
-        NSString *p = [appDir stringByAppendingPathComponent:n];
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:p isDirectory:&isDir] && isDir) [oldDirs addObject:p];
+    NSMutableSet *busy = [NSMutableSet set];
+    for (TZDebugExportResult *job in DKLeases().allObjects) [busy addObject:job.workingDirectoryURL.lastPathComponent];
+    NSMutableDictionary<NSString *, NSDate *> *dates = [NSMutableDictionary dictionary];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+        NSString *key = DKJobKey(name);
+        if (!key || [busy containsObject:key]) continue;
+        NSDictionary *info = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:name] error:nil];
+        if (![info[NSFileType] isEqual:name.pathExtension.length ? NSFileTypeRegular : NSFileTypeDirectory]) continue;
+        NSDate *date = info[NSFileModificationDate];
+        if (date && (!dates[key] || [date compare:dates[key]] == NSOrderedDescending)) dates[key] = date;
     }
-    [oldDirs sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+    NSArray *sorted = [dates keysSortedByValueUsingComparator:^NSComparisonResult(NSDate *a, NSDate *b) {
         return [b compare:a];
     }];
-    for (NSUInteger i = 3; i < oldDirs.count; i++) {
-        [fm removeItemAtPath:oldDirs[i] error:nil];
+    // 仅在下次生成时回收；给新任务留一个位置，最多保留两个未过期旧现场。
+    NSUInteger kept = 0;
+    for (NSString *key in sorted) {
+        if (++kept <= 2 && dates[key].timeIntervalSinceNow > -86400) continue;
+        NSString *root = [dir stringByAppendingPathComponent:key];
+        [fm removeItemAtPath:root error:nil];
+        [fm removeItemAtPath:[root stringByAppendingPathExtension:@"zip"] error:nil];
     }
+}
 
-    [fm removeItemAtPath:rootDir error:nil];
-    [fm removeItemAtPath:zipPath error:nil];
-
-    NSError *directoryError = nil;
-    if (![fm createDirectoryAtPath:rootDir withIntermediateDirectories:YES attributes:nil error:&directoryError]) {
-        if (error) *error = DKMakeExportError(2, @"无法创建导出目录", directoryError);
-        return nil;
+static TZDebugExportResult *DKReserveJob(NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *cache = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject] ?: NSTemporaryDirectory();
+    NSString *appDir = [[cache stringByAppendingPathComponent:@"tz"] stringByAppendingPathComponent:DKSafeFileName(NSBundle.mainBundle.bundleIdentifier)];
+    appDir = appDir.stringByStandardizingPath;
+    NSString *key = [@"DYDebugKit-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *root = [appDir stringByAppendingPathComponent:key];
+    NSString *zip = [root stringByAppendingPathExtension:@"zip"];
+    NSError *failure = nil;
+    @synchronized (DKLeases()) {
+        if (![appDir isAbsolutePath] || ![root.stringByDeletingLastPathComponent isEqual:appDir] ||
+            ![fm createDirectoryAtPath:appDir withIntermediateDirectories:YES attributes:nil error:&failure] ||
+            [fm fileExistsAtPath:zip] ||
+            ![fm createDirectoryAtPath:root withIntermediateDirectories:NO attributes:nil error:&failure]) {
+            if (error) *error = DKMakeExportError(2, @"无法创建本地目录，请检查可用空间。", failure);
+            return nil;
+        }
+        TZDebugExportResult *job = [TZDebugExportResult new];
+        job.workingDirectoryURL = [NSURL fileURLWithPath:root isDirectory:YES];
+        job.zipURL = [NSURL fileURLWithPath:zip];
+        [DKLeases() addObject:job];
+        DKPruneInactive(appDir);
+        return job;
     }
+}
 
+static BOOL DKWritePackage(TZDebugExportResult *job, TZDebugExportContext *context, TZDebugExportMode mode,
+                           DYExportProgress progress, NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *rootDir = job.workingDirectoryURL.path;
+    NSString *zipPath = job.zipURL.path;
     DKExportSink *sink = [[DKExportSink alloc] initWithRootDir:rootDir];
-    DKWriteString(sink, @"README.txt", DKReadme(context, mode), mode == TZDebugExportModeAudio);
-    if (mode != TZDebugExportModeAllClasses) { DKWriteData(sink, @"ui/screenshot.png", context.screenshotPNG, NO); }
+    if (mode != TZDebugExportModeAllClasses && context.screenshotRequested) {
+        job.includesScreenshot = DKWriteData(sink, @"ui/screenshot.png", context.screenshotPNG.length ? context.screenshotPNG : nil, NO);
+    }
+    DKWriteString(sink, @"README.txt", DKReadme(context, mode, job.includesScreenshot), mode == TZDebugExportModeAudio);
     if (mode != TZDebugExportModeAllClasses) {
         NSDictionary<NSString *, NSString *> *probes = context.probes;
         if (probes.count == 0 && context.probeText.length) {
             probes = @{@"tabbar": context.probeText};
         }
         if (probes.count == 0) {
-            DKWriteString(sink, @"probe/README.txt", @"no probes ran; check TZRegisterBuiltinProbes()\n", NO);
+            DKWriteString(sink, @"probe/README.txt", @"本次没有可用的探针输出。\n", NO);
         } else {
             for (NSString *name in probes) {
                 NSString *safeProbeName = DKSafeFileName([name description]);
@@ -542,10 +555,10 @@ TZDebugExportResult *TZDebugCreateExport(TZDebugExportContext *context,
     if (mode == TZDebugExportModeAudio) {
         DKWriteAudioFiles(sink, context.audioCapture, progress);
     } else if (mode == TZDebugExportModeAllClasses) {
-        // 【核心修改】全量 ClassDump 模式：直接调用，绝不写多余的页面探针和截图
+        NSUInteger before = sink.files.count;
         DKWriteAllClasses(sink, progress);
+        if (sink.files.count == before) sink.criticalFailed = YES;
     } else {
-        // 本页导出模式：包含截图、树、探针等
         DKWritePageFiles(sink, context, progress);
     }
 
@@ -554,6 +567,8 @@ TZDebugExportResult *TZDebugCreateExport(TZDebugExportContext *context,
         @"mode": DKModeName(mode),
         @"tzVersion": DK_VERSION,
         @"device": context.metadata ?: @{},
+        @"screenshot": job.includesScreenshot ? @"included" :
+            ((mode != TZDebugExportModeAllClasses && context.screenshotRequested) ? @"unavailable" : @"off"),
         @"declaredState": context.audioCapture.declaredState ?: @"not-applicable",
         @"actualState": context.audioCapture.actualState ?: @"not-applicable",
         @"sampling": mode == TZDebugExportModeAudio ? @{
@@ -563,7 +578,7 @@ TZDebugExportResult *TZDebugCreateExport(TZDebugExportContext *context,
             @"snapshotsAtSeconds": @[ @0, @2.5, @5 ],
         } : @{},
         @"integrity": @{
-            @"complete": @(!sink.criticalFailed && sink.droppedFiles == 0),
+            @"complete": @(!sink.criticalFailed && sink.droppedFiles == 0 && !sink.errors.count),
             @"status": sink.criticalFailed ? @"critical-failure"
                      : (sink.droppedFiles ? @"truncated"
                      : (sink.errors.count ? @"complete-with-recoverable-errors" : @"complete")),
@@ -572,38 +587,33 @@ TZDebugExportResult *TZDebugCreateExport(TZDebugExportContext *context,
             @"truncated": @(sink.droppedFiles > 0),
             @"droppedFiles": @(sink.droppedFiles),
             @"errorCount": @(sink.errors.count),
-            @"errors": sink.errors,
+            @"errors": [sink.errors copy],
         },
     };
-    DKWriteJSON(sink, @"manifest.json", manifest, mode == TZDebugExportModeAudio);
+    DKWriteJSON(sink, @"manifest.json", manifest, YES);
 
     if (sink.criticalFailed) {
-        if (error) {
-            *error = [NSError errorWithDomain:DKExportErrorDomain code:3 userInfo:@{
-                NSLocalizedDescriptionKey: @"关键文件写入失败，工作目录已保留",
-                TZDebugExportWorkingDirectoryKey: rootDir,
-            }];
-        }
-        return nil;
+        if (error) *error = [NSError errorWithDomain:DKExportErrorDomain code:3 userInfo:@{
+            NSLocalizedDescriptionKey: @"关键内容缺失，未生成 ZIP。请检查存储空间或重新选择范围。",
+            TZDebugExportWorkingDirectoryKey: rootDir,
+        }];
+        return NO;
     }
 
-    if (progress) progress(@"压缩 zip...");
+    if (progress) progress(DYPackaging, 0, 0);
     NSError *zipError = nil;
-    BOOL zipped = sink.files.count > 0 && [TZZipWriter createZipAtPath:zipPath
-                                                              rootDir:rootDir
-                                                                files:sink.files
-                                                             progress:nil
-                                                                error:&zipError];
+    BOOL zipped = sink.files.count > 0 && [TZZipWriter createZipAtPath:zipPath rootDir:rootDir
+        files:sink.files progress:^(CGFloat fraction) {
+            if (progress && isfinite(fraction) && fraction >= 0 && fraction <= 1)
+                progress(DYPackaging, (NSUInteger)(fraction * 1000), 1000);
+        } error:&zipError];
+    if (progress) progress(DYVerifying, 0, 0);
     NSError *attributeError = nil;
     NSDictionary *attributes = zipped ? [fm attributesOfItemAtPath:zipPath error:&attributeError] : nil;
     NSNumber *zipSize = attributes[NSFileSize];
     if (!zipped || zipError || attributeError || zipSize.unsignedLongLongValue <= 22) {
         NSError *underlying = zipError ?: attributeError;
-        NSString *message = underlying
-            ? [NSString stringWithFormat:@"ZIP 生成失败（%lu 个待打包文件）：%@",
-               (unsigned long)sink.files.count, underlying.localizedDescription]
-            : [NSString stringWithFormat:@"ZIP 未生成或内容为空（%lu 个待打包文件）",
-               (unsigned long)sink.files.count];
+        NSString *message = @"ZIP 打包失败，请检查剩余空间后重试。";
         [fm removeItemAtPath:zipPath error:nil];
         // 工作目录留着：它是唯一能解释这次失败的现场。
         NSMutableDictionary *info = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -612,13 +622,31 @@ TZDebugExportResult *TZDebugCreateExport(TZDebugExportContext *context,
         }];
         if (underlying) info[NSUnderlyingErrorKey] = underlying;
         if (error) *error = [NSError errorWithDomain:DKExportErrorDomain code:4 userInfo:info];
+        return NO;
+    }
+    job.fileCount = sink.files.count;
+    job.byteCount = zipSize.unsignedLongLongValue;
+    job.warningCount = sink.droppedFiles + sink.errors.count;
+    return YES;
+}
+
+TZDebugExportResult *TZDebugCreateExport(TZDebugExportContext *context, TZDebugExportMode mode,
+                                         DYExportProgress progress, NSError **error) {
+    if (!context || mode > TZDebugExportModeAllClasses ||
+        (mode == TZDebugExportModeAudio && !context.audioCapture) ||
+        (mode == TZDebugExportModePage && !context.viewTreeJSON.count)) {
+        if (error) *error = DKMakeExportError(1, @"导出上下文不完整，请重新选择页面。", nil);
         return nil;
     }
-
-    TZDebugExportResult *result = [TZDebugExportResult new];
-    result.zipURL = [NSURL fileURLWithPath:zipPath];
-    result.workingDirectoryURL = [NSURL fileURLWithPath:rootDir isDirectory:YES];
-    return result;
+    @try {
+        TZRefreshValidClassSet();
+        TZDebugExportResult *job = DKReserveJob(error);
+        if (!job || !DKWritePackage(job, context, mode, progress, error)) return nil;
+        return job;
+    } @catch (__unused NSException *exception) {
+        if (error) *error = DKMakeExportError(5, @"整理诊断数据时发生异常，未分享任何文件。", nil);
+        return nil;
+    }
 }
 
 void TZDebugCleanupExport(TZDebugExportResult *result) {
@@ -627,6 +655,3 @@ void TZDebugCleanupExport(TZDebugExportResult *result) {
     if (result.workingDirectoryURL.isFileURL) [fm removeItemAtURL:result.workingDirectoryURL error:nil];
     if (result.zipURL.isFileURL) [fm removeItemAtURL:result.zipURL error:nil];
 }
-// DK_README_V3
-// DK_README_V31
-// DK_README_V32

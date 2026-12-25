@@ -15,11 +15,16 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
-static NSMutableSet<NSString *> *gPageSwiftClasses = nil;
-
-void DKRecordHitTest(UIView *hitView, CGPoint point);
-
 @implementation TZDebugExportContext
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _pageClassNames = @[];
+        _pageSwiftClassNames = @[];
+    }
+    return self;
+}
+
 @end
 
 #pragma mark - 小型格式化工具
@@ -112,74 +117,94 @@ static BOOL TZIsDebugWindow(UIWindow *window) {
     return NO;
 }
 
-NSArray<UIWindow *> *TZDebugActiveWindows(void) {
-    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            if (scene.activationState != UISceneActivationStateForegroundActive) continue;
-            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-                if (!window || TZIsDebugWindow(window)) continue;
-                if (window.hidden || window.alpha <= 0.01) continue;
-                [windows addObject:window];
-            }
-        }
+// A nil scene is valid only for a registered legacy window in a scene-less app.
+// Never fall back to UIApplication.windows when a scene is inactive or empty.
+static NSArray<UIWindow *> *DKForegroundWindows(UIWindowScene *scene) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (app.applicationState != UIApplicationStateActive) return @[];
+    if (scene) {
+        if (scene.activationState != UISceneActivationStateForegroundActive ||
+            ![app.connectedScenes containsObject:scene]) return @[];
+        return scene.windows;
     }
-    if (windows.count == 0) {
+    if (app.connectedScenes.count != 0) return @[];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        for (UIWindow *window in UIApplication.sharedApplication.windows) {
-            if (!window || TZIsDebugWindow(window)) continue;
-            if (window.hidden || window.alpha <= 0.01) continue;
-            [windows addObject:window];
-        }
+    return app.windows;
 #pragma clang diagnostic pop
+}
+
+static BOOL DKVisibleWindow(UIWindow *window, UIWindowScene *scene) {
+    return window && window.windowScene == scene && !window.hidden && window.alpha > 0.01 &&
+           isfinite(window.windowLevel) && !TZIsDebugWindow(window);
+}
+
+static BOOL DKValidTarget(UIWindow *window, UIWindowScene *scene) {
+    return DKVisibleWindow(window, scene) && fabs(window.windowLevel - UIWindowLevelNormal) <= 0.01 &&
+           [DKForegroundWindows(scene) indexOfObjectIdenticalTo:window] != NSNotFound;
+}
+
+static BOOL DKMatchesSelection(UIWindow *window, UIView *view) {
+    return !view || view == window || (view.window == window && [view isDescendantOfView:window]);
+}
+
+NSArray<UIWindow *> *TZDebugActiveWindows(void) {
+    if (![NSThread isMainThread]) return @[];
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    NSSet<UIScene *> *scenes = UIApplication.sharedApplication.connectedScenes;
+    for (UIScene *scene in scenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        for (UIWindow *window in DKForegroundWindows(windowScene)) {
+            if (DKVisibleWindow(window, windowScene)) [windows addObject:window];
+        }
     }
-    return windows;
+    if (!scenes.count) {
+        for (UIWindow *window in DKForegroundWindows(nil)) {
+            if (DKVisibleWindow(window, nil)) [windows addObject:window];
+        }
+    }
+    return [windows copy];
+}
+
+static UIWindow *DKPreferredWindow(UIWindowScene *scene) {
+    UIWindow *fallback = nil;
+    for (UIWindow *window in DKForegroundWindows(scene)) {
+        if (!DKVisibleWindow(window, scene) || fabs(window.windowLevel - UIWindowLevelNormal) > 0.01) continue;
+        if (window.isKeyWindow) return window;
+        if (!fallback) fallback = window;
+    }
+    return fallback;
 }
 
 UIWindow *TZDebugTargetWindow(void) {
-    NSArray<UIWindow *> *windows = TZDebugActiveWindows();
-    for (UIWindow *window in windows) if (window.isKeyWindow) return window;
-    return windows.firstObject;
-}
-
-UIWindow * _Nullable TZDebugTargetWindowForScene(UIWindowScene * _Nullable scene) {
-    if (scene == nil) return nil;
-    if (@available(iOS 13.0, *)) {
-        if (scene.activationState != UISceneActivationStateForegroundActive) return nil;
-
-        UIWindow *fallback = nil;
-        for (UIWindow *window in scene.windows) {
-            if (!window || TZIsDebugWindow(window)) continue;
-            if (window.hidden || window.alpha <= 0.01) continue;
-            // Only capture the app's ordinary content window, not alert or overlay windows.
-            if (fabs(window.windowLevel - UIWindowLevelNormal) > 0.01) continue;
-            if (window.isKeyWindow) return window;
-            if (fallback == nil) fallback = window;
-        }
-        return fallback;
+    if (![NSThread isMainThread]) return nil;
+    UIWindowScene *active = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]] ||
+            scene.activationState != UISceneActivationStateForegroundActive) continue;
+        if (active) return nil;
+        active = (UIWindowScene *)scene;
     }
-    return nil;
+    return DKPreferredWindow(active);
 }
 
-// Keep a page capture within the scene that initiated it. Other active scenes
-// may contain an unrelated document or user session in the same process.
+UIWindow *TZDebugTargetWindowForScene(UIWindowScene *scene) {
+    if (![NSThread isMainThread] || !scene) return nil;
+    return DKPreferredWindow(scene);
+}
+
+// Only the initiating scene's visible windows can participate in a snapshot.
 static NSArray<UIWindow *> *DKWindowsForTargetWindow(UIWindow *targetWindow) {
-    NSArray<UIWindow *> *active = TZDebugActiveWindows();
-    if (@available(iOS 13.0, *)) {
-        UIWindowScene *targetScene = targetWindow.windowScene;
-        if (targetScene) {
-            NSMutableArray<UIWindow *> *sameScene = [NSMutableArray array];
-            for (UIWindow *window in active) {
-                if (window.windowScene == targetScene) [sameScene addObject:window];
-            }
-            if (sameScene.count == 0 && targetWindow) [sameScene addObject:targetWindow];
-            return sameScene;
-        }
-        if (targetWindow) return @[targetWindow];
+    if (!targetWindow) return @[];
+    UIWindowScene *scene = targetWindow.windowScene;
+    if (!DKValidTarget(targetWindow, scene)) return @[];
+    if (!scene) return @[targetWindow];
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for (UIWindow *window in scene.windows) {
+        if (DKVisibleWindow(window, scene)) [windows addObject:window];
     }
-    return active;
+    return [windows indexOfObjectIdenticalTo:targetWindow] != NSNotFound ? [windows copy] : @[];
 }
 
 static UIViewController *DKViewControllerForView(UIView *view) {
@@ -211,6 +236,7 @@ static UIViewController *DKTopViewControllerFrom(UIViewController *vc) {
 }
 
 UIViewController *TZDebugTopPresenter(UIWindow *window) {
+    if (![NSThread isMainThread] || !window || !DKValidTarget(window, window.windowScene)) return nil;
     return DKTopViewControllerFrom(window.rootViewController);
 }
 
@@ -239,36 +265,43 @@ static NSDictionary *DKLayerInfo(CALayer *layer) {
     };
 }
 
+// One policy for JSON, text, accessibility fields, built-ins and screenshot masks.
+static BOOL DKIsTextInput(UIView *view) {
+    return [view conformsToProtocol:@protocol(UITextInput)] ||
+           [view conformsToProtocol:@protocol(UIKeyInput)];
+}
+
 static BOOL DKViewIsTextInputOrDescendant(UIView *view) {
-    for (UIView *current = view; current != nil; current = current.superview) {
-        if ([current conformsToProtocol:@protocol(UITextInput)]) return YES;
+    NSUInteger depth = 0;
+    for (UIView *current = view; current; current = current.superview) {
+        if (DKIsTextInput(current) || ++depth > 512) return YES;
     }
     return NO;
 }
 
 static BOOL DKViewContainsTextInput(UIView *root) {
     if (!root) return NO;
-    NSMutableArray<UIView *> *pending = [NSMutableArray arrayWithObject:root];
-    NSMutableSet<NSValue *> *seen = [NSMutableSet set];
-    for (NSUInteger index = 0; index < pending.count; index++) {
-        UIView *view = pending[index];
-        NSValue *identity = [NSValue valueWithPointer:(__bridge const void *)view];
-        if ([seen containsObject:identity]) continue;
-        [seen addObject:identity];
-        if ([view conformsToProtocol:@protocol(UITextInput)]) return YES;
+    if (DKIsTextInput(root)) return YES;
+    NSArray<UIView *> *children = root.subviews;
+    if (!children.count) return NO;
+    // Short-lived identity set only; never reuse a negative decision after a
+    // client getter, a probe, or a later snapshot may have changed the subtree.
+    NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    NSMutableArray<UIView *> *pending = [children mutableCopy];
+    while (pending.count) {
+        UIView *view = pending.lastObject;
+        [pending removeLastObject];
+        if ([seen containsObject:view] || DKIsTextInput(view)) return YES;
+        [seen addObject:view];
         [pending addObjectsFromArray:view.subviews];
     }
     return NO;
 }
 
 static BOOL DKShouldRedactViewText(UIView *view) {
-    if (DKViewIsTextInputOrDescendant(view)) return YES;
-    BOOL maySerializeText = [view respondsToSelector:@selector(text)] ||
-                            [view respondsToSelector:@selector(attributedText)] ||
-                            [view isKindOfClass:[UIButton class]] ||
-                            view.accessibilityLabel.length > 0 ||
-                            view.accessibilityIdentifier.length > 0;
-    return maySerializeText && DKViewContainsTextInput(view);
+    // Never read an editable container's synthesized accessibility strings just
+    // to decide whether they need redacting.
+    return DKViewIsTextInputOrDescendant(view) || DKViewContainsTextInput(view);
 }
 
 static NSMutableDictionary *DKBaseViewInfo(UIView *view, NSUInteger depth) {
@@ -491,101 +524,120 @@ static void DKAppendVCText(UIViewController *vc, NSUInteger depth, NSMutableStri
 // screenshot does not disclose input contents (including revealed passwords).
 // Use an explicit stack rather than recursion: unusual/deep UIKit trees must not
 // overflow the capture thread's stack.
-static void DKCollectTextInputRects(UIView *root, UIWindow *targetWindow, NSMutableArray<NSValue *> *rects) {
-    if (!root || !targetWindow || !rects) return;
-    NSMutableArray<UIView *> *pending = [NSMutableArray arrayWithObject:root];
-    NSMutableSet<NSValue *> *seen = [NSMutableSet set];
-    for (NSUInteger index = 0; index < pending.count; index++) {
-        UIView *view = pending[index];
-        NSValue *identity = [NSValue valueWithPointer:(__bridge const void *)view];
-        if ([seen containsObject:identity]) continue;
-        [seen addObject:identity];
-        if (view.hidden || view.alpha <= 0.01) continue;
+static BOOL DKDrawable(CGRect bounds, CGFloat scale) {
+    if (!isfinite(bounds.origin.x) || !isfinite(bounds.origin.y) || !isfinite(scale) || scale <= 0) return NO;
+    double w = ceil(bounds.size.width * scale), h = ceil(bounds.size.height * scale);
+    return w >= 1 && h >= 1 && w <= 8192 && h <= 8192 && w * h <= 12000000;
+}
 
-        UIWindow *sourceWindow = view.window;
-        if ([view conformsToProtocol:@protocol(UITextInput)] && sourceWindow &&
-            sourceWindow.screen == targetWindow.screen) {
-            // Convert through screen coordinates because these windows may have
-            // separate view hierarchies even though they share one UIScreen.
-            CGRect inSourceWindow = [view convertRect:view.bounds toView:sourceWindow];
-            CGRect onScreen = [sourceWindow convertRect:inSourceWindow toWindow:nil];
-            CGRect inTargetWindow = [targetWindow convertRect:onScreen fromWindow:nil];
-            CGRect clipped = CGRectIntersection(inTargetWindow, targetWindow.bounds);
-            if (isfinite(clipped.origin.x) && isfinite(clipped.origin.y) &&
-                isfinite(clipped.size.width) && isfinite(clipped.size.height) &&
-                !CGRectIsNull(clipped) && !CGRectIsEmpty(clipped)) {
-                [rects addObject:[NSValue valueWithCGRect:clipped]];
-            }
+// 输入区域在绘制前后各取一次并遮挡并集。归属或坐标不明确时整张省略。
+static BOOL DKCollectTextInputRects(UIWindow *root, UIWindow *target, NSMutableArray<NSValue *> *rects) {
+    NSMutableArray<UIView *> *pending = [NSMutableArray arrayWithObject:root];
+    NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    while (pending.count) {
+        UIView *view = pending.lastObject;
+        [pending removeLastObject];
+        if ([seen containsObject:view]) return NO;
+        [seen addObject:view];
+        if (view.hidden || view.alpha <= 0) continue;
+        if (DKIsTextInput(view)) {
+            if (view.window != root || root.screen != target.screen) return NO;
+            CGRect local = [view convertRect:view.bounds toView:root];
+            CGRect bounds = [root convertRect:local toWindow:target];
+            if (!DKDrawable(bounds, target.screen.scale)) return NO;
+            CGRect clip = CGRectIntersection(CGRectInset(bounds, -2, -2), target.bounds);
+            if (!CGRectIsNull(clip) && !CGRectIsEmpty(clip)) [rects addObject:[NSValue valueWithCGRect:clip]];
         }
         [pending addObjectsFromArray:view.subviews];
     }
+    return YES;
 }
 
-// 按 windowLevel 从低到高逐个画，截图才等于用户真正看到的画面。
-// 只画 key 窗口会漏掉浮层：某些 App 的内嵌画中画窗口 在 windowLevel 2000，
-// 它铺满全屏时导出截图却一切正常，排查会整整绕一轮。
-static NSData *DKScreenshotPNG(UIWindow *targetWindow) {
-    if (!targetWindow) return NSData.data;
+static BOOL DKWindowMapsAxisAligned(UIWindow *window, UIWindow *target) {
+    CGRect b = window.bounds;
+    CGPoint tl = [window convertPoint:CGPointMake(CGRectGetMinX(b), CGRectGetMinY(b)) toWindow:target];
+    CGPoint tr = [window convertPoint:CGPointMake(CGRectGetMaxX(b), CGRectGetMinY(b)) toWindow:target];
+    CGPoint bl = [window convertPoint:CGPointMake(CGRectGetMinX(b), CGRectGetMaxY(b)) toWindow:target];
+    CGPoint br = [window convertPoint:CGPointMake(CGRectGetMaxX(b), CGRectGetMaxY(b)) toWindow:target];
+    CGFloat epsilon = 0.5 / MAX(1, target.screen.scale);
+    if (!isfinite(tl.x) || !isfinite(tl.y) || !isfinite(tr.x) || !isfinite(tr.y) ||
+        !isfinite(bl.x) || !isfinite(bl.y) || !isfinite(br.x) || !isfinite(br.y)) return NO;
+    // drawInRect scales without rotation or mirroring; reject transforms whose
+    // actual corner mapping disagrees with that exact operation.
+    return fabs(tl.y - tr.y) <= epsilon && fabs(bl.y - br.y) <= epsilon &&
+           fabs(tl.x - bl.x) <= epsilon && fabs(tr.x - br.x) <= epsilon &&
+           tr.x > tl.x && bl.y > tl.y;
+}
 
-    NSArray<UIWindow *> *windows =
-        [DKWindowsForTargetWindow(targetWindow) sortedArrayUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
+static NSData *DKScreenshotPNG(UIWindow *target) {
+    @try {
+    UIWindowScene *scene = target.windowScene;
+    CGRect bounds = target.bounds;
+    CGFloat scale = target.screen.scale;
+    if (!DKDrawable(bounds, scale)) return nil;
+    NSArray *windows = [DKWindowsForTargetWindow(target) sortedArrayWithOptions:NSSortStable
+        usingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
             if (a.windowLevel == b.windowLevel) return NSOrderedSame;
             return a.windowLevel < b.windowLevel ? NSOrderedAscending : NSOrderedDescending;
         }];
-    if (windows.count == 0) windows = @[ targetWindow ];
-
-    CGSize canvasSize = targetWindow.bounds.size;
-    CGFloat scale = targetWindow.screen.scale;
-    if (scale <= 0) scale = 0;
-    CGRect canvasBounds = (CGRect){ CGPointZero, canvasSize };
-    UIGraphicsBeginImageContextWithOptions(canvasSize, NO, scale);
-    for (UIWindow *window in windows) {
-        // Snapshot each same-scene window in its own local coordinates, then
-        // place it at the converted target-window rect. This preserves floating
-        // windows whose frame origin differs from the key window's origin.
-        UIGraphicsBeginImageContextWithOptions(window.bounds.size, NO, scale);
-        BOOL drew = [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
-        if (!drew) [window.layer renderInContext:UIGraphicsGetCurrentContext()];
-        UIImage *snapshot = UIGraphicsGetImageFromCurrentImageContext();
-        UIGraphicsEndImageContext();
-
-        CGRect inTargetWindow = [window convertRect:window.bounds toWindow:targetWindow];
-        CGRect canvasRect = CGRectOffset(inTargetWindow,
-                                         -CGRectGetMinX(targetWindow.bounds),
-                                         -CGRectGetMinY(targetWindow.bounds));
-        if (snapshot && isfinite(canvasRect.origin.x) && isfinite(canvasRect.origin.y) &&
-            isfinite(canvasRect.size.width) && isfinite(canvasRect.size.height) &&
-            !CGRectIsNull(canvasRect) && !CGRectIsEmpty(canvasRect)) {
-            [snapshot drawInRect:canvasRect];
-        }
-
-        // Redact immediately after this window, not after compositing all
-        // windows: higher-level same-scene PiP/floating windows must remain visible.
-        NSMutableArray<NSValue *> *redactions = [NSMutableArray array];
-        DKCollectTextInputRects(window, targetWindow, redactions);
-        if (redactions.count > 0) {
-            CGContextRef context = UIGraphicsGetCurrentContext();
-            CGContextSaveGState(context);
-            CGContextSetFillColorWithColor(context, UIColor.blackColor.CGColor);
-            for (NSValue *value in redactions) {
-                CGRect rect = CGRectOffset(value.CGRectValue,
-                                           -CGRectGetMinX(targetWindow.bounds),
-                                           -CGRectGetMinY(targetWindow.bounds));
-                rect = CGRectIntersection(rect, canvasBounds);
-                if (!CGRectIsNull(rect) && !CGRectIsEmpty(rect)) UIRectFill(rect);
+    if (!windows.count) return nil;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = scale;
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *canvas = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:format];
+    __block BOOL complete = NO;
+    @try {
+        UIImage *image = [canvas imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            if (!ctx.CGContext) return;
+            for (UIWindow *window in windows) @autoreleasepool {
+                CGRect local = window.bounds;
+                if (!DKVisibleWindow(window, scene) || window.screen != target.screen || !DKDrawable(local, scale)) return;
+                CGRect frame = [window convertRect:local toWindow:target];
+                if (!DKDrawable(frame, scale) || !DKWindowMapsAxisAligned(window, target)) return;
+                NSMutableArray *masks = [NSMutableArray array];
+                if (!DKCollectTextInputRects(window, target, masks)) return;
+                UIGraphicsImageRenderer *part = [[UIGraphicsImageRenderer alloc] initWithSize:local.size format:format];
+                __block BOOL drew = NO;
+                UIImage *shot = [part imageWithActions:^(UIGraphicsImageRendererContext *sub) {
+                    if (!sub.CGContext) return;
+                    drew = [window drawViewHierarchyInRect:(CGRect){CGPointZero, local.size} afterScreenUpdates:NO];
+                }];
+                if (!shot || !drew || !DKVisibleWindow(window, scene) || !CGRectEqualToRect(window.bounds, local) ||
+                    !CGRectEqualToRect(frame, [window convertRect:local toWindow:target]) ||
+                    !DKCollectTextInputRects(window, target, masks)) return;
+                [shot drawInRect:CGRectOffset(frame, -bounds.origin.x, -bounds.origin.y)];
+                // 按窗口层级立即遮挡，不把下一层的内容重画到遮挡上方。
+                CGContextSetFillColorWithColor(ctx.CGContext, UIColor.blackColor.CGColor);
+                for (NSValue *mask in masks) {
+                    CGRect rect = CGRectOffset(mask.CGRectValue, -bounds.origin.x, -bounds.origin.y);
+                    CGContextFillRect(ctx.CGContext, rect);
+                }
             }
-            CGContextRestoreGState(context);
-        }
-    }
-    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return image ? UIImagePNGRepresentation(image) : NSData.data;
+            complete = DKValidTarget(target, scene) && CGRectEqualToRect(bounds, target.bounds);
+        }];
+        if (complete && image) return UIImagePNGRepresentation(image);
+    } @catch (__unused NSException *e) { return nil; }
+    return nil;
+    } @catch (__unused NSException *e) { return nil; }
 }
 
 #pragma mark - 通用探针框架
 
-static NSMutableDictionary<NSString *, DKProbeBlock> *gProbeBlocks = nil;
-static NSMutableArray<NSString *> *gProbeOrder = nil;
+// The registry is for client callbacks only. Built-ins below are fixed, so a
+// caller cannot replace the audited path with a block under the same name.
+static NSMutableDictionary<NSString *, DKProbeBlock> *gProbeBlocks;
+static NSMutableArray<NSString *> *gProbeOrder;
+
+static NSObject *DKProbeLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lock = [NSObject new];
+        gProbeBlocks = [NSMutableDictionary dictionary];
+        gProbeOrder = [NSMutableArray array];
+    });
+    return lock;
+}
 
 static NSString *TZCaptureTabBarProbe(UIWindow *window);
 static NSString *TZCaptureAnomaliesProbe(UIWindow *window);
@@ -614,34 +666,42 @@ static BOOL DKApplicationContainsTextInput(UIWindow *targetWindow) {
 }
 
 void TZRegisterProbe(NSString *name, DKProbeBlock block) {
-    if (!name.length || !block) return;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        gProbeBlocks = [NSMutableDictionary dictionary];
-        gProbeOrder = [NSMutableArray array];
-    });
-    if (!gProbeBlocks[name]) [gProbeOrder addObject:name];
-    gProbeBlocks[name] = [block copy];
+    NSString *key = [name copy];
+    if (!key.length || !block || [key isEqualToString:@"tabbar"] ||
+        [key isEqualToString:@"anomalies"] || [key isEqualToString:@"touch"]) return;
+    DKProbeBlock callback = [block copy];
+    @synchronized (DKProbeLock()) {
+        if (!gProbeBlocks[key]) [gProbeOrder addObject:key];
+        gProbeBlocks[key] = callback;
+    }
 }
 
-static NSDictionary<NSString *, NSString *> *TZRunAllProbes(UIWindow *window) {
-    NSMutableDictionary *result = [NSMutableDictionary dictionary];
-    if (DKApplicationContainsTextInput(window)) {
-        // Built-ins only. Custom blocks are opaque and may serialize input values.
-        result[@"tabbar"] = TZCaptureTabBarProbe(window) ?: @"";
-        result[@"anomalies"] = TZCaptureAnomaliesProbe(window) ?: @"";
-        result[@"touch"] = TZCaptureHitTestProbe(window) ?: @"";
-        return result;
+static NSDictionary<NSString *, NSString *> *TZRunAllProbes(UIWindow *window, UIWindowScene *scene) {
+    if (!DKValidTarget(window, scene)) return nil;
+    NSArray<NSString *> *order;
+    NSDictionary<NSString *, DKProbeBlock> *blocks;
+    @synchronized (DKProbeLock()) {
+        order = [gProbeOrder copy];
+        blocks = [gProbeBlocks copy];
     }
-    for (NSString *name in gProbeOrder) {
+    // No callback while locked. A registration during this pass takes effect
+    // on the next page. With no client blocks, don't inspect unrelated scenes.
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    result[@"tabbar"] = [TZCaptureTabBarProbe(window) copy] ?: @"";
+    result[@"anomalies"] = [TZCaptureAnomaliesProbe(window) copy] ?: @"";
+    result[@"touch"] = [TZCaptureHitTestProbe(window) copy] ?: @"";
+    for (NSString *name in order) {
+        // An earlier callback may have added an input or invalidated the target.
+        if (DKApplicationContainsTextInput(window) || !DKValidTarget(window, scene)) break;
         @try {
-            NSString *text = gProbeBlocks[name](window);
-            if (text.length) result[name] = text;
-        } @catch (NSException *e) {
-            result[name] = [NSString stringWithFormat:@"# probe '%@' threw: %@\n", name, e.reason];
+            DKProbeBlock callback = blocks[name];
+            NSString *text = callback(window);
+            if ([text isKindOfClass:NSString.class] && text.length) result[name] = [text copy];
+        } @catch (__unused NSException *exception) {
+            result[name] = @"# probe failed\n";
         }
     }
-    return result;
+    return [result copy];
 }
 
 static BOOL TZIsDecorativeView(UIView *v) {
@@ -661,7 +721,7 @@ static void DKAppendViewNode(UIView *v, NSMutableString *out, NSUInteger depth) 
     [out appendFormat:@"%@%@ frame=%@ hidden=%d alpha=%.2f user=%d\n",
      indent, NSStringFromClass([v class]), NSStringFromCGRect(v.frame),
      (int)v.hidden, v.alpha, (int)v.userInteractionEnabled];
-    BOOL redactText = DKViewIsTextInputOrDescendant(v) || DKViewContainsTextInput(v);
+    BOOL redactText = DKShouldRedactViewText(v);
     if (!redactText && [v isKindOfClass:[UILabel class]]) {
         UILabel *lbl = (UILabel *)v;
         if (lbl.text.length > 0) {
@@ -684,14 +744,14 @@ static NSString *DKTabBarLabel(UIView *v) {
     NSString *cls = NSStringFromClass([v class]);
     // A tab item may itself wrap an editable control; do not expose any label
     // synthesized by that composite container.
-    if (DKViewIsTextInputOrDescendant(v) || DKViewContainsTextInput(v)) return cls;
+    if (DKShouldRedactViewText(v)) return cls;
     NSString *label = v.accessibilityLabel ?: @"";
     if (label.length == 0 && [cls containsString:@"Plus"]) label = @"+";
     
     // 深入子视图找 UILabel 或 UIButton 的 title
     if (label.length == 0) {
         for (UIView *sub in v.subviews) {
-            BOOL redactSubtreeText = DKViewIsTextInputOrDescendant(sub) || DKViewContainsTextInput(sub);
+            BOOL redactSubtreeText = DKShouldRedactViewText(sub);
             if (!redactSubtreeText && [sub isKindOfClass:[UILabel class]] && ((UILabel *)sub).text.length > 0) {
                 label = ((UILabel *)sub).text; break;
             }
@@ -799,9 +859,13 @@ static void DKCollectAnomaliesFromView(UIView *v, NSMutableString *out, CGRect w
 
 #pragma mark - 内置探针：最后一次点击命中 (Hit Test)
 
-// Keep only the diagnostic values, not a live UIView: retaining the last
-// tapped view can keep an obsolete hierarchy alive until another touch.
-static NSString *gLastHitSnapshot = nil;
+// Retain only formatted values. A scene or window that disappeared cannot be
+// matched by a new object reusing its old address.
+static NSString *gLastHitSnapshot;
+static __weak UIWindow *gLastHitWindow;
+static __weak UIWindowScene *gLastHitScene;
+static BOOL gLastHitWasLegacy;
+static NSUInteger gHitTestGeneration;
 
 static NSObject *DKHitTestSnapshotLock(void) {
     static NSObject *lock = nil;
@@ -832,10 +896,41 @@ static NSString *DKCreateHitTestSnapshot(UIView *hitView, CGPoint point) {
     return [snapshot copy];
 }
 
-void DKRecordHitTest(UIView *hitView, CGPoint point) {
-    NSString *snapshot = DKCreateHitTestSnapshot(hitView, point);
+static NSUInteger DKInvalidateHitTest(void) {
     @synchronized (DKHitTestSnapshotLock()) {
-        gLastHitSnapshot = snapshot;
+        gLastHitSnapshot = nil;
+        gLastHitWindow = nil;
+        gLastHitScene = nil;
+        gLastHitWasLegacy = NO;
+        return ++gHitTestGeneration;
+    }
+}
+
+void DKClearHitTest(void) {
+    DKInvalidateHitTest();
+}
+
+void DKRecordHitTest(UIView *hitView, CGPoint point) {
+    if (![NSThread isMainThread]) return;
+    NSUInteger generation = DKInvalidateHitTest();
+    if (!hitView || !isfinite(point.x) || !isfinite(point.y)) return;
+    @try {
+        UIWindow *window = hitView.window;
+        UIWindowScene *scene = window.windowScene;
+        if (!DKValidTarget(window, scene) || !DKMatchesSelection(window, hitView) ||
+            DKViewIsTextInputOrDescendant(hitView)) return;
+        NSString *snapshot = DKCreateHitTestSnapshot(hitView, point);
+        if (!DKValidTarget(window, scene) || !DKMatchesSelection(window, hitView)) return;
+        // A background clear or nested event during a client getter wins.
+        @synchronized (DKHitTestSnapshotLock()) {
+            if (generation != gHitTestGeneration) return;
+            gLastHitWindow = window;
+            gLastHitScene = scene;
+            gLastHitWasLegacy = !scene;
+            gLastHitSnapshot = snapshot;
+        }
+    } @catch (__unused NSException *exception) {
+        // The previous record was already invalidated. Never log client data.
     }
 }
 
@@ -845,8 +940,13 @@ static NSString *TZCaptureHitTestProbe(UIWindow *window) {
     [out appendString:@"# 记录用户在点击悬浮球导出前，最后一次触摸屏幕命中的视图\n\n"];
 
     NSString *snapshot = nil;
-    @synchronized (DKHitTestSnapshotLock()) {
-        snapshot = [gLastHitSnapshot copy];
+    UIWindowScene *scene = window.windowScene;
+    if (DKValidTarget(window, scene)) {
+        @synchronized (DKHitTestSnapshotLock()) {
+            if (gLastHitWindow == window && gLastHitScene == scene && gLastHitWasLegacy == !scene) {
+                snapshot = gLastHitSnapshot;
+            }
+        }
     }
     if (!snapshot) {
         [out appendString:@"(No touch recorded yet)\n"];
@@ -878,9 +978,8 @@ static NSString *TZCaptureTabBarProbe(UIWindow *window) {
 
     NSMutableArray<UIView *> *tabBars = [NSMutableArray array];
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window];
-    while (queue.count) {
-        UIView *v = queue.firstObject;
-        [queue removeObjectAtIndex:0];
+    for (NSUInteger index = 0; index < queue.count; index++) {
+        UIView *v = queue[index];
         NSString *cls = NSStringFromClass([v class]);
         BOOL isRootTabBar = [v isKindOfClass:[UITabBar class]]
                          || [cls hasSuffix:@"TabBar"];
@@ -903,21 +1002,6 @@ static NSString *TZCaptureTabBarProbe(UIWindow *window) {
     return out;
 }
 
-static void TZRegisterBuiltinProbes(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        TZRegisterProbe(@"tabbar", ^NSString *(UIWindow *window) {
-            return TZCaptureTabBarProbe(window);
-        });
-        TZRegisterProbe(@"anomalies", ^NSString *(UIWindow *window) {
-            return TZCaptureAnomaliesProbe(window);
-        });
-        TZRegisterProbe(@"touch", ^NSString *(UIWindow *window) {
-            return TZCaptureHitTestProbe(window);
-        });
-    });
-}
-
 #pragma mark - 页面类收集
 
 // 收集一个类及其整条继承链的类名：跳过运行时生成子类噪声，但继续上溯 → 自动收到真实基类。
@@ -931,31 +1015,31 @@ static void DKCollectClassAndSupers(Class cls, NSMutableSet<NSString *> *names) 
 }
 
 // 递归收集视图子树里每个 view 及其 layer 的类（含继承链）。
-static void DKCollectPageClassesFromView(UIView *view, NSMutableSet<NSString *> *names) {
+static void DKCollectPageClassesFromView(UIView *view, NSMutableSet<NSString *> *names,
+                                         NSMutableSet<NSString *> *swiftNames) {
     if (!view) return;
     NSString *vClsName = NSStringFromClass(object_getClass(view));
     if ([vClsName containsString:@"."] || [vClsName hasPrefix:@"_TtC"]) {
-        if (!gPageSwiftClasses) gPageSwiftClasses = [NSMutableSet set];
-        [gPageSwiftClasses addObject:vClsName];
+        [swiftNames addObject:vClsName];
     }
     DKCollectClassAndSupers(object_getClass(view), names);
     DKCollectClassAndSupers(object_getClass(view.layer), names);
-    for (UIView *sub in view.subviews) DKCollectPageClassesFromView(sub, names);
+    for (UIView *sub in view.subviews) DKCollectPageClassesFromView(sub, names, swiftNames);
 }
 
 // 递归收集 VC 树（child + presented）里每个 VC 及其已加载 view 的类（含继承链）。
-static void DKCollectPageClassesFromVC(UIViewController *vc, NSMutableSet<NSString *> *names, NSHashTable *seen) {
+static void DKCollectPageClassesFromVC(UIViewController *vc, NSMutableSet<NSString *> *names,
+                                       NSMutableSet<NSString *> *swiftNames, NSHashTable *seen) {
     if (!vc || [seen containsObject:vc]) return;
     [seen addObject:vc];
     NSString *vcClsName = NSStringFromClass(object_getClass(vc));
     if ([vcClsName containsString:@"."] || [vcClsName hasPrefix:@"_TtC"]) {
-        if (!gPageSwiftClasses) gPageSwiftClasses = [NSMutableSet set];
-        [gPageSwiftClasses addObject:vcClsName];
+        [swiftNames addObject:vcClsName];
     }
     DKCollectClassAndSupers(object_getClass(vc), names);
     if (vc.isViewLoaded) DKCollectClassAndSupers(object_getClass(vc.view), names);
-    for (UIViewController *child in vc.childViewControllers) DKCollectPageClassesFromVC(child, names, seen);
-    if (vc.presentedViewController) DKCollectPageClassesFromVC(vc.presentedViewController, names, seen);
+    for (UIViewController *child in vc.childViewControllers) DKCollectPageClassesFromVC(child, names, swiftNames, seen);
+    if (vc.presentedViewController) DKCollectPageClassesFromVC(vc.presentedViewController, names, swiftNames, seen);
 }
 
 static NSDictionary *TZDebugMetadata(UIWindow *targetWindow, CGPoint point) {
@@ -975,39 +1059,16 @@ static NSDictionary *TZDebugMetadata(UIWindow *targetWindow, CGPoint point) {
     };
 }
 
-// 音频专项导出只用得上元信息和截图。整棵 view tree 有几 MB，
-// 采到再丢等于让主线程白跑一趟，所以单开这条轻量路径。
-static TZDebugExportContext *TZDebugBuildMetadataContext(UIWindow *targetWindow, BOOL includeScreenshot) {
-    TZDebugExportContext *context = [TZDebugExportContext new];
-    context.metadata = TZDebugMetadata(targetWindow, CGPointZero);
-    if (includeScreenshot) context.screenshotPNG = DKScreenshotPNG(targetWindow);
-    context.sourceView = targetWindow;
-    context.presenter = TZDebugTopPresenter(targetWindow);
-    return context;
-}
-
-TZDebugExportContext *TZDebugCaptureMetadataContext(UIWindow *targetWindow) {
-    return TZDebugBuildMetadataContext(targetWindow, YES);
-}
-
-TZDebugExportContext *TZDebugCaptureMetadataOnlyContext(UIWindow *targetWindow) {
-    return TZDebugBuildMetadataContext(targetWindow, NO);
-}
-
-
-NSArray<NSString *> *TZGetCapturedPageSwiftClasses(void) {
-    return gPageSwiftClasses ? [gPageSwiftClasses allObjects] : @[];
-}
-
 // DK_FORWARD_DECL: 采集函数 forward declaration（避免 implicit declaration）
 static NSString *TZCaptureInteractivesText(UIWindow *window);
 static NSString *TZCaptureTextsText(UIWindow *window);
 static NSString *TZCaptureImagesText(UIWindow *window); // DK_FEATURE_IMAGES
 static NSString *TZCaptureRespondersText(UIWindow *window); // DK_FEATURE_RESPONDERS
 
-TZDebugExportContext *TZDebugCaptureContext(UIWindow *targetWindow, CGPoint point, UIView *selectedView) {
-    TZDebugExportContext *context = [TZDebugExportContext new];
+static BOOL DKPopulatePage(TZDebugExportContext *context, UIWindow *targetWindow, UIWindowScene *scene,
+                           CGPoint point, UIView *selectedView) {
     NSArray<UIWindow *> *windows = DKWindowsForTargetWindow(targetWindow);
+    if (!windows.count) return NO;
     NSMutableArray *windowsJSON = [NSMutableArray array];
     NSMutableArray *treeJSON = [NSMutableArray array];
     NSMutableArray *layersJSON = [NSMutableArray array];
@@ -1015,20 +1076,23 @@ TZDebugExportContext *TZDebugCaptureContext(UIWindow *targetWindow, CGPoint poin
     NSMutableString *vcText = [NSMutableString string];
     NSHashTable *seenVCs = [NSHashTable weakObjectsHashTable];
     NSMutableSet<NSString *> *pageClasses = [NSMutableSet set];
+    NSMutableSet<NSString *> *pageSwiftClasses = [NSMutableSet set];
     NSHashTable *seenClassVCs = [NSHashTable weakObjectsHashTable];
 
     for (UIWindow *window in windows) {
+        if (!DKVisibleWindow(window, scene)) return NO;
         [windowsJSON addObject:DKWindowJSON(window)];
         [treeJSON addObject:DKViewTreeJSON(window, 0, layersJSON)];
         DKAppendViewTreeText(window, 0, treeText);
-        DKCollectPageClassesFromView(window, pageClasses);
-        DKCollectPageClassesFromVC(window.rootViewController, pageClasses, seenClassVCs);
+        DKCollectPageClassesFromView(window, pageClasses, pageSwiftClasses);
+        DKCollectPageClassesFromVC(window.rootViewController, pageClasses, pageSwiftClasses, seenClassVCs);
         if (window.rootViewController) {
             [vcText appendFormat:@"Window %@ %@\n", TZClassName(window), DKStringFromPointer((__bridge const void *)window)];
             DKAppendVCText(window.rootViewController, 1, vcText, seenVCs);
         }
     }
 
+    if (!DKValidTarget(targetWindow, scene) || !DKMatchesSelection(targetWindow, selectedView)) return NO;
     UIViewController *nearestVC = DKViewControllerForView(selectedView);
     NSDictionary *selected = @{
         @"tapPointInWindow": DKPointDict(point),
@@ -1051,26 +1115,69 @@ TZDebugExportContext *TZDebugCaptureContext(UIWindow *targetWindow, CGPoint poin
                          (unsigned long)windows.count,
                          (unsigned long)selectedView.subviews.count];
 
-    context.metadata = TZDebugMetadata(targetWindow, point);
-    context.windowsJSON = windowsJSON;
-    context.viewTreeJSON = treeJSON;
+    context.windowsJSON = [windowsJSON copy];
+    context.viewTreeJSON = [treeJSON copy];
     context.viewTreeText = treeText;
     context.selectedViewJSON = selected;
     context.viewControllersText = vcText;
-    context.layersJSON = layersJSON;
-    context.screenshotPNG = DKScreenshotPNG(targetWindow);
+    context.layersJSON = [layersJSON copy];
+    if (context.screenshotRequested) context.screenshotPNG = DKScreenshotPNG(targetWindow);
     context.summary = summary;
     context.pageClassNames = pageClasses.allObjects;
+    context.pageSwiftClassNames = pageSwiftClasses.allObjects;
     context.interactivesText = TZCaptureInteractivesText(targetWindow); // DK_FEATURE_INTERACTIVES
     context.textsText = TZCaptureTextsText(targetWindow);              // DK_FEATURE_TEXTS
     context.imagesText = TZCaptureImagesText(targetWindow);                // DK_FEATURE_IMAGES
     context.respondersText = TZCaptureRespondersText(targetWindow);        // DK_FEATURE_RESPONDERS
-    TZRegisterBuiltinProbes();
-    context.probes = TZRunAllProbes(targetWindow);
+    NSDictionary<NSString *, NSString *> *probes = TZRunAllProbes(targetWindow, scene);
+    if (!probes) return NO;
+    context.probes = probes;
     context.probeText = context.probes[@"tabbar"] ?: @"";
-    context.sourceView = targetWindow;
-    context.presenter = TZDebugTopPresenter(targetWindow);
-    return context;
+    return YES;
+}
+
+// All entry points share this gate. A probe (or UIKit callback) can call back
+// synchronously; never start another capture while constructing this one.
+static TZDebugExportContext *DKCapture(UIWindow *targetWindow, CGPoint point, UIView *selectedView,
+                                       BOOL metadataOnly, BOOL includeScreenshot) {
+    static BOOL capturing; // main-thread only
+    if (![NSThread isMainThread] || !targetWindow || capturing ||
+        !isfinite(point.x) || !isfinite(point.y)) return nil;
+
+    capturing = YES;
+    @try {
+        UIWindowScene *scene = targetWindow.windowScene;
+        if (!DKValidTarget(targetWindow, scene) || !DKMatchesSelection(targetWindow, selectedView)) return nil;
+        TZDebugExportContext *context = [TZDebugExportContext new];
+        context.metadata = TZDebugMetadata(targetWindow, point);
+        context.screenshotRequested = !metadataOnly && includeScreenshot;
+        if (!metadataOnly && !DKPopulatePage(context, targetWindow, scene, point, selectedView)) return nil;
+        context.sourceView = targetWindow;
+        context.presenter = TZDebugTopPresenter(targetWindow);
+        if (!DKValidTarget(targetWindow, scene) || !DKMatchesSelection(targetWindow, selectedView)) return nil;
+        return context;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    } @finally {
+        capturing = NO;
+    }
+}
+
+TZDebugExportContext *TZDebugCapturePage(UIWindow *targetWindow, CGPoint point, UIView *selectedView,
+                                         BOOL includeScreenshot) {
+    return DKCapture(targetWindow, point, selectedView, NO, includeScreenshot);
+}
+
+TZDebugExportContext *TZDebugCaptureContext(UIWindow *targetWindow, CGPoint point, UIView *selectedView) {
+    return TZDebugCapturePage(targetWindow, point, selectedView, NO);
+}
+
+TZDebugExportContext *TZDebugCaptureMetadataOnlyContext(UIWindow *targetWindow) {
+    return DKCapture(targetWindow, CGPointZero, nil, YES, NO);
+}
+
+TZDebugExportContext *TZDebugCaptureMetadataContext(UIWindow *targetWindow) {
+    return TZDebugCaptureMetadataOnlyContext(targetWindow);
 }
 
 // ============================================================
@@ -1192,11 +1299,14 @@ static NSString *TZCaptureInteractivesText(UIWindow *window) {
 static void DKCollectTextsFromView(UIView *v, NSMutableString *out, NSUInteger depth) {
     if (!v) return;
 
-    // Passwords, search queries, chat drafts, and other editable text are user data.
-    // Suppress text from the entire control subtree, including private child views.
-    BOOL redactText = DKShouldRedactViewText(v);
+    // Never descend into an input control for text collection. For containers
+    // without a text source, avoid an extra subtree privacy scan altogether.
+    if (DKIsTextInput(v)) return;
+    BOOL hasTextSource = [v respondsToSelector:@selector(text)] ||
+                         [v respondsToSelector:@selector(attributedText)] ||
+                         [v isKindOfClass:[UIButton class]];
     NSString *text = nil;
-    if (!redactText) {
+    if (hasTextSource && !DKShouldRedactViewText(v)) {
         // DK_FEATURE_UNIVERSAL_TEXT: 通用 text 抓取，覆盖 UILabel / YYLabel /
         // DUXBaseLabel / AWEUserNameLabel 等所有自定义 Label 子类
         if ([v respondsToSelector:@selector(text)]) {
@@ -1232,7 +1342,7 @@ static void DKCollectTextsFromView(UIView *v, NSMutableString *out, NSUInteger d
 
 static NSString *TZCaptureTextsText(UIWindow *window) {
     NSMutableString *out = [NSMutableString string];
-    [out appendString:@"# Texts (UILabel / non-editable text / UIButton title; UITextInput values omitted for privacy)\n"];
+    [out appendString:@"# Texts (UILabel / non-editable text / UIButton title; UITextInput and UIKeyInput values omitted for privacy)\n"];
     if (!window) { [out appendString:@"(no window)\n"]; return out; }
     DKCollectTextsFromView(window, out, 0);
     return out;

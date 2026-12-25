@@ -18,6 +18,9 @@ typedef void (^TZZipProgressBlock)(CGFloat progress);
 
 @interface TZZipWriter : NSObject
 
+/// 调用约定：传入 rootDir 下普通文件的完整路径；同一路径重复出现时仅写入一次。
+/// 导出方至少提供一个条目；允许空文件。仅条目数支持 ZIP64，大小和偏移仍用 ZIP32。
+/// 同步进度按输入项计，不能以进度代替返回值判断打包是否成功。
 + (BOOL)createZipAtPath:(NSString *)zipPath
                 rootDir:(NSString *)rootDir
                   files:(NSArray<NSString *> *)files

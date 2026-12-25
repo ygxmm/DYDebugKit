@@ -18,26 +18,29 @@ NS_ASSUME_NONNULL_BEGIN
 /// 一次页面快照的产物（纯数据；序列化由 TZDebugExport 负责）。
 @interface TZDebugExportContext : NSObject
 @property (nonatomic, strong) NSDictionary *metadata;
-@property (nonatomic, strong) NSArray *windowsJSON;
-@property (nonatomic, strong) NSArray *viewTreeJSON;
-@property (nonatomic, copy) NSString *viewTreeText;
-@property (nonatomic, strong) NSDictionary *selectedViewJSON;
-@property (nonatomic, copy) NSString *viewControllersText;
-@property (nonatomic, strong) NSArray *layersJSON;
-@property (nonatomic, strong) NSData *screenshotPNG;
-@property (nonatomic, copy) NSString *summary;
-@property (nonatomic, strong) NSArray<NSString *> *pageClassNames;
-@property (nonatomic, copy) NSString *interactivesText; // DK_FEATURE_INTERACTIVES
-@property (nonatomic, copy) NSString *textsText;        // DK_FEATURE_TEXTS
-@property (nonatomic, copy) NSString *imagesText;        // DK_FEATURE_IMAGES
-@property (nonatomic, copy) NSString *respondersText;    // DK_FEATURE_RESPONDERS
+@property (nonatomic, strong, nullable) NSArray *windowsJSON;
+@property (nonatomic, strong, nullable) NSArray *viewTreeJSON;
+@property (nonatomic, copy, nullable) NSString *viewTreeText;
+@property (nonatomic, strong, nullable) NSDictionary *selectedViewJSON;
+@property (nonatomic, copy, nullable) NSString *viewControllersText;
+@property (nonatomic, strong, nullable) NSArray *layersJSON;
+@property (nonatomic, assign) BOOL screenshotRequested;
+/// 未请求或无法安全绘制时均为 nil；不能用截图内容反推用户是否开启。
+@property (nonatomic, strong, nullable) NSData *screenshotPNG;
+@property (nonatomic, copy, nullable) NSString *summary;
+@property (nonatomic, copy, nullable) NSArray<NSString *> *pageClassNames;
+@property (nonatomic, copy, nullable) NSArray<NSString *> *pageSwiftClassNames;
+@property (nonatomic, copy, nullable) NSString *interactivesText; // DK_FEATURE_INTERACTIVES
+@property (nonatomic, copy, nullable) NSString *textsText;        // DK_FEATURE_TEXTS
+@property (nonatomic, copy, nullable) NSString *imagesText;        // DK_FEATURE_IMAGES
+@property (nonatomic, copy, nullable) NSString *respondersText;    // DK_FEATURE_RESPONDERS
 /// 主线程生成的探针文本（probe/tabbar.txt）；后台导出只落盘，不再读 UIKit。
-@property (nonatomic, copy) NSString *probeText;
-@property (nonatomic, strong) NSDictionary<NSString *, NSString *> *probes;
+@property (nonatomic, copy, nullable) NSString *probeText;
+@property (nonatomic, strong, nullable) NSDictionary<NSString *, NSString *> *probes;
 /// 音频专项模式的五秒采样产物；普通页面/全类导出时为 nil。
-@property (nonatomic, strong) TZAudioProbeCapture *audioCapture;
-@property (nonatomic, weak) UIView *sourceView;
-@property (nonatomic, weak) UIViewController *presenter;
+@property (nonatomic, strong, nullable) TZAudioProbeCapture *audioCapture;
+@property (nonatomic, weak, nullable) UIView *sourceView;
+@property (nonatomic, weak, nullable) UIViewController *presenter;
 @end
 
 typedef NSString * _Nullable (^DKProbeBlock)(UIWindow * _Nullable window);
@@ -47,31 +50,30 @@ FOUNDATION_EXPORT void TZRegisterProbe(NSString *name, DKProbeBlock block);
 extern "C" {
 #endif
 
-/// 前台全部可见窗口（排除调试自身窗口），按系统返回顺序。
-/// 探针必须逐个看：浮层窗口（如 AWEDPlayerPiPWindow，windowLevel 2000）盖在主窗口之上，
-/// 只看 key 窗口会把它当成不存在。
-/// 记录最后一次点击命中的 View 及坐标（供 Hit-test 探针使用）
+/// 清空点击快照，不触碰 UIKit。其余 UIKit 入口只接受主线程调用。
+void DKClearHitTest(void);
 void DKRecordHitTest(UIView * _Nullable hitView, CGPoint point);
 
+/// 前台全部可见窗口（排除调试自身窗口），按系统返回顺序。
 NSArray<UIWindow *> *TZDebugActiveWindows(void);
 
-/// 前台 key 窗口（排除调试自身窗口）。
-UIWindow *TZDebugTargetWindow(void);
+/// 无法确定唯一前台场景时返回 nil。
+UIWindow * _Nullable TZDebugTargetWindow(void);
 
 /// 只在指定前台 scene 中选择普通应用窗口（优先 key）；绝不跨 scene 回退。
 UIWindow * _Nullable TZDebugTargetWindowForScene(UIWindowScene * _Nullable scene);
 
-/// 某窗口当前最顶层的 VC（穿透 present/nav/tab）。
-UIViewController *TZDebugTopPresenter(UIWindow *window);
+UIViewController * _Nullable TZDebugTopPresenter(UIWindow *window);
 
-/// 抓取一次页面快照。
-TZDebugExportContext *TZDebugCaptureContext(UIWindow *targetWindow, CGPoint point, UIView *selectedView);
+/// 仅显式传 YES 时才尝试截图。窗口无效或选中视图不属于目标窗口时返回 nil。
+TZDebugExportContext * _Nullable TZDebugCapturePage(UIWindow *targetWindow, CGPoint point,
+                                                    UIView * _Nullable selectedView, BOOL includeScreenshot);
 
-/// 只采元信息与截图，不遍历 view tree；音频专项导出用。
-TZDebugExportContext *TZDebugCaptureMetadataContext(UIWindow *targetWindow);
-
-/// 仅采元信息，不生成截图；用于不消费截图的全类导出。
-TZDebugExportContext *TZDebugCaptureMetadataOnlyContext(UIWindow *targetWindow);
+/// 兼容入口，一律不截图。
+TZDebugExportContext * _Nullable TZDebugCaptureContext(UIWindow *targetWindow, CGPoint point,
+                                                       UIView * _Nullable selectedView);
+TZDebugExportContext * _Nullable TZDebugCaptureMetadataContext(UIWindow *targetWindow);
+TZDebugExportContext * _Nullable TZDebugCaptureMetadataOnlyContext(UIWindow *targetWindow);
 
 #ifdef __cplusplus
 }
@@ -80,5 +82,3 @@ TZDebugExportContext *TZDebugCaptureMetadataOnlyContext(UIWindow *targetWindow);
 NS_ASSUME_NONNULL_END
 
 #endif /* TZDebugCapture_h */
-
-NSArray<NSString *> *TZGetCapturedPageSwiftClasses(void);
