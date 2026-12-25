@@ -6,13 +6,7 @@
 @interface DYDebugOverlayWindow : UIWindow
 @end
 
-@interface DYDebugActivator : NSObject
-+ (void)handle:(UILongPressGestureRecognizer *)gesture;
-@end
-
 static DYDebugOverlayWindow *gWindow;
-static NSHashTable<UIWindow *> *gAttachedWindows;
-static id<UIGestureRecognizerDelegate> gGestureDelegate;
 
 @implementation DYDebugOverlayWindow
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
@@ -48,82 +42,7 @@ static void DYShowOverlay(void) {
         return;
     }
 }
-
-#pragma mark - Gesture Delegate
-
-@interface DYGestureDelegate : NSObject <UIGestureRecognizerDelegate>
-@end
-
-@implementation DYGestureDelegate
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
-shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    return YES;
-}
-
-@end
-
-#pragma mark - Activator
-
-@implementation DYDebugActivator
-
-+ (void)handle:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
-    UIWindow *sourceWindow = [gesture.view isKindOfClass:UIWindow.class]
-        ? (UIWindow *)gesture.view : nil;
-    if (sourceWindow.windowScene != nil) DYShowOverlayInScene(sourceWindow.windowScene);
-    else DYShowOverlay();
-}
-
-@end
-
-#pragma mark - Install Gesture
-
-static BOOL DYWindowAlreadyAttached(UIWindow *window) {
-    if (window == nil) return YES;
-    if (gAttachedWindows == nil) {
-        gAttachedWindows = [NSHashTable weakObjectsHashTable];
-        return NO;
-    }
-    return [gAttachedWindows containsObject:window];
-}
-
-static void DYInstallActivatorOnWindow(UIWindow *window) {
-    if (window == nil) return;
-    if (window == gWindow) return;
-    if (window.hidden) return;
-    if (window.alpha <= 0.0) return;
-    if (window.windowLevel > UIWindowLevelNormal + 1.0) return;
-    if (DYWindowAlreadyAttached(window)) return;
-
-    UILongPressGestureRecognizer *gesture =
-        [[UILongPressGestureRecognizer alloc]
-            initWithTarget:[DYDebugActivator class]
-                    action:@selector(handle:)];
-
-    gesture.minimumPressDuration = 1.5;
-    gesture.numberOfTouchesRequired = 2;
-    gesture.numberOfTapsRequired = 0;
-    gesture.cancelsTouchesInView = NO;
-    gesture.delaysTouchesBegan = NO;
-    gesture.delaysTouchesEnded = NO;
-
-    if (gGestureDelegate == nil) {
-        gGestureDelegate = [DYGestureDelegate new];
-    }
-    gesture.delegate = gGestureDelegate;
-
-    [window addGestureRecognizer:gesture];
-
-    [gAttachedWindows addObject:window];
-}
-
-// 弱表去重，避免每次前后台切换重复加手势。
 static void DYRefreshWindows(void) {
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (scene.activationState != UISceneActivationStateForegroundActive || ![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows) DYInstallActivatorOnWindow(window);
-    }
     DYShowOverlay();
 }
 

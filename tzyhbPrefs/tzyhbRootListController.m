@@ -374,6 +374,9 @@ static void DYSetChange(NSMutableDictionary *edits, NSDictionary *saved, NSStrin
         NSError *error = nil;
         NSData *source = DYReadSnapshot(DYJBPath(DYJSONPath), &error);
         id raw = source ? [NSJSONSerialization JSONObjectWithData:source options:0 error:&error] : @{};
+        if (!source && [raw isKindOfClass:NSDictionary.class]) {
+            raw = @{ DYDefaultBundleID: @YES };
+        }
         NSString *issue = nil;
         if (error || ![raw isKindOfClass:NSDictionary.class]) issue = @"无法读取设置或格式有误。未覆盖原文件，请检查后下拉刷新。";
         BOOL complete = NO;

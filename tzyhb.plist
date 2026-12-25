@@ -6,7 +6,7 @@
     <dict>
         <key>Bundles</key>
         <array>
-            <string>invalid.dydebugkit.unconfigured</string>
+            <string>com.xingin.xhs</string>
         </array>
     </dict>
 </dict>

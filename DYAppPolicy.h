@@ -1,7 +1,9 @@
 #pragma once
 #import <Foundation/Foundation.h>
 
-// 设置和插件共用一份规则。过滤器未配置时不选择任何真实应用。
+static NSString *const DYDefaultBundleID = @"com.xingin.xhs";
+
+// 设置和插件共用一份规则。过滤器未配置时默认选择小红书。
 static inline BOOL DYAllowsBundle(NSString *bid) {
     if (![bid isKindOfClass:NSString.class] || !bid.length ||
         [bid isEqualToString:@"invalid.dydebugkit.unconfigured"] ||
